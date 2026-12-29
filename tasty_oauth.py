@@ -17,7 +17,7 @@ OAUTH_DEFAULT_LIFETIME_SECS = 900
 
 
 class TastyAuthError(RuntimeError):
-    """An OAuth failure that callers should treat as permanent for this run."""
+    """Fail closed unless startup explicitly recognizes a transient failure."""
 
     def __init__(self, phase: str, *, status: int | None = None,
                  detail: str = "unavailable", challenge_present: bool = False):
@@ -30,8 +30,45 @@ class TastyAuthError(RuntimeError):
             f"challenge_present={challenge_present} error={detail}"
         )
 
+    @property
+    def grant_rejected(self):
+        detail = self.detail.lower().replace("-", "_")
+        return self.phase == "oauth-token" and any(
+            marker in detail for marker in ("invalid_grant", "grant deactivated", "grant revoked")
+        )
+
+    @property
+    def transient(self):
+        if self.grant_rejected or self.challenge_present or self.phase not in {"oauth-token", "quote-token"}:
+            return False
+        return self.status in {502, 503, 504} or (
+            self.status is None and self.detail in {
+                "ConnectionError", "Timeout", "ConnectTimeout", "ReadTimeout",
+            }
+        )
+
+
+def startup_authenticate(authenticate, window_open, delays, report):
+    """Retry only before opening a stream or writing anything. Check after sleep too."""
+    waits = iter(delays)
+    while window_open(0):
+        try:
+            result = authenticate()
+        except TastyAuthError as exc:
+            delay = next(waits, None)
+            if not exc.transient or delay is None or not window_open(delay):
+                raise
+            report(f"startup {exc.phase} status={exc.status} transient retry_in={delay}s")
+            time.sleep(delay)
+            continue
+        if window_open(0):
+            return result
+        break
+    raise TastyAuthError("startup-window", detail="outside-session")
+
 
 _SAFE_AUTH_ERROR_KEYS = {
+    "error",
     "code",
     "error-code",
     "error-description",
@@ -76,7 +113,15 @@ def _safe_broker_error(resp: requests.Response) -> str:
                 visit(child)
 
     visit(payload)
-    return "; ".join(fields[:8]) or "unavailable"
+    # Never interpolate free-form upstream messages in logs or tracebacks.
+    text = " ".join(fields).lower().replace("-", "_")
+    if "grant deactivated" in text:
+        return "invalid_grant:deactivated"
+    if "grant revoked" in text:
+        return "invalid_grant:revoked"
+    if "invalid_grant" in text:
+        return "invalid_grant"
+    return "[redacted]" if fields else "unavailable"
 
 
 def _auth_error_from_response(phase: str, resp: requests.Response) -> TastyAuthError:
@@ -157,7 +202,7 @@ class OAuthTokenManager:
                     timeout=15,
                 )
             except Exception as exc:
-                raise TastyAuthError("oauth-token", detail=type(exc).__name__) from exc
+                raise TastyAuthError("oauth-token", detail=type(exc).__name__) from None
 
             if not 200 <= resp.status_code < 300:
                 raise _auth_error_from_response("oauth-token", resp)
@@ -176,12 +221,12 @@ class OAuthTokenManager:
                     or token_type.lower() != "bearer"
                 ):
                     raise ValueError("invalid OAuth token response")
-            except Exception as exc:
+            except Exception:
                 raise TastyAuthError(
                     "oauth-token",
                     status=resp.status_code,
                     detail="malformed-success-response",
-                ) from exc
+                ) from None
 
             self._access_token = access_token
             self._expires_at = self._clock() + float(expires_in)
@@ -198,7 +243,7 @@ def _get_quote_token(access_token: str) -> requests.Response:
             timeout=10,
         )
     except Exception as exc:
-        raise TastyAuthError("quote-token", detail=type(exc).__name__) from exc
+        raise TastyAuthError("quote-token", detail=type(exc).__name__) from None
 
 
 def tasty_auth(token_manager: OAuthTokenManager, *, force_refresh: bool = False) -> dict:
@@ -224,14 +269,14 @@ def tasty_auth(token_manager: OAuthTokenManager, *, force_refresh: bool = False)
             )
             if not isinstance(streamer_token, str) or not streamer_token:
                 raise ValueError("invalid quote token")
-        except Exception as exc:
+        except Exception:
             raise TastyAuthError(
                 "quote-token",
                 status=quote_resp.status_code,
                 detail="malformed-success-response",
-            ) from exc
+            ) from None
 
-        print(f"  streamer token obtained  url={streamer_url}")
+        print("  streamer token obtained")
         return {
             "access_token": access_token,
             "streamer_token": streamer_token,
@@ -240,4 +285,4 @@ def tasty_auth(token_manager: OAuthTokenManager, *, force_refresh: bool = False)
     except TastyAuthError:
         raise
     except Exception as exc:
-        raise TastyAuthError("unexpected", detail=type(exc).__name__) from exc
+        raise TastyAuthError("unexpected", detail=type(exc).__name__) from None
