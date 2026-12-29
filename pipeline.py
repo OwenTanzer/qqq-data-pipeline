@@ -45,7 +45,7 @@ from botocore.exceptions import ClientError
 
 from manifest_store import (ManifestConflict, ManifestDamaged, ManifestUnreadable,
                               add_date, empty_manifest_seed, read_manifest, update_manifest)
-from tasty_oauth import OAuthTokenManager, TASTY_BASE, bearer_headers, tasty_auth
+from tasty_oauth import OAuthTokenManager, TASTY_BASE, bearer_headers, startup_authenticate, tasty_auth
 
 # -- config --------------------------------------------------------------------
 
@@ -621,7 +621,17 @@ def main():
         print(f"Chain for {today} already in R2 -- skipping chain fetch.")
     else:
         print(f"Fetching chain for {today} via DXLink ...")
-        auth = tasty_auth(OAuthTokenManager.from_env())
+        manager = OAuthTokenManager.from_env()
+
+        def window_open(delay):
+            at = datetime.now(_ET) + timedelta(seconds=delay)
+            return at.date() == today and 390 <= at.hour * 60 + at.minute < 570
+
+        # No capture or archive write is inside this retry loop.
+        auth = startup_authenticate(
+            lambda: tasty_auth(manager), window_open, (300, 900) + (1800,) * 5,
+            lambda message: print(message, flush=True),
+        )
         rows = fetch_via_dxlink(today, auth)
         finished = datetime.now(_ET)
         if finished.date() != today or (finished.hour, finished.minute) >= (9, 30):
